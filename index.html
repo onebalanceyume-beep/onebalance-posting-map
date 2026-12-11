@@ -11,9 +11,9 @@
 <meta name="apple-mobile-web-app-title" content="ポスティング地図">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="theme-color" content="#DD0B1B">
-<link rel="apple-touch-icon" href="apple-touch-icon.png?v=2">
-<link rel="icon" type="image/png" href="icon-192.png?v=2">
-<link rel="manifest" href="manifest.webmanifest?v=2">
+<link rel="apple-touch-icon" href="apple-touch-icon.png?v=3">
+<link rel="icon" type="image/png" href="icon-192.png?v=3">
+<link rel="manifest" href="manifest.webmanifest?v=3">
 <title>ポスティング塗り地図</title>
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
 <style>
@@ -83,10 +83,10 @@ footer{flex:none;background:#fff;border-top:1px solid var(--line);padding:8px ma
   </div>
 
   <footer>
-    <div class="tip">地図をタップ → 赤くなる ／ もう一度タップ → 白に戻る（自動で保存されます）</div>
+    <div class="tip">地図をタップ → 赤くなる ／ もう一度タップ → 白に戻る（自動で保存・スタッフと共有）</div>
     <div class="row">
       <button class="btn" id="btnBackup">保存コード</button>
-      <button class="btn" id="btnReset">全部消す</button>
+      <button class="btn" id="btnSync">保存を確認中…</button>
     </div>
     <div class="stats"><span id="sPaint">配った 0マス</span><span id="sArea">約0.00 km²</span></div>
   </footer>
@@ -95,7 +95,7 @@ footer{flex:none;background:#fff;border-top:1px solid var(--line);padding:8px ma
 <div id="sheet">
   <div class="panel">
     <h2 id="sheetTitle">保存コード</h2>
-    <p id="sheetText">このコードを別の端末に貼り付けると、同じ塗り状態になります。</p>
+    <p id="sheetText">前に使っていた端末の塗り状態を引き継ぐ時だけ使います。貼り付けると、今の地図に追加で塗られます。</p>
     <textarea id="code" spellcheck="false"></textarea>
     <div class="row">
       <button class="btn red" id="btnCopy">コピー</button>
@@ -109,7 +109,9 @@ footer{flex:none;background:#fff;border-top:1px solid var(--line);padding:8px ma
 <script>
 (function(){
   "use strict";
-  var APP_VER = "2";
+  var APP_VER = "3";
+  var API = "https://script.google.com/macros/s/AKfycbzqydFm15Ua7qOzWCy5wIJBWCl6ngCpXhCBucB_E_I6Pp_557DgP6CLQPe8uTtYdfHkrQ/exec";
+  var PEND = "posting-map-pending-v1";
   var STORE = "posting-map-v1";
   var CELL_M = 40;                       // 1マスの一辺(m)
   var ORIGIN_LAT = 35.40, ORIGIN_LNG = 133.30; // マス番号の原点（固定）
@@ -130,6 +132,65 @@ footer{flex:none;background:#fff;border-top:1px solid var(--line);padding:8px ma
   }
   function save(){
     try{ localStorage.setItem(STORE, JSON.stringify({p:Object.keys(painted), t:Object.keys(target)})); }catch(e){}
+  }
+
+  /* ---------- みんなで共有して保存（Googleスプレッドシート） ---------- */
+  var pending = {}, syncing = false, flushT = null, retryT = null;
+  function loadPending(){ try{ pending = JSON.parse(localStorage.getItem(PEND) || "{}") || {}; }catch(e){ pending = {}; } }
+  function savePending(){ try{ localStorage.setItem(PEND, JSON.stringify(pending)); }catch(e){} }
+  function hasApi(){ return API && API.indexOf("__") !== 0; }
+  function setSync(st){
+    var b = document.getElementById("btnSync"); if(!b) return;
+    var t = {ok:"✓ 保存済み", saving:"保存中…", off:"⚠ 未保存（再送します）", none:"この端末のみ保存"}[st] || "";
+    b.textContent = t; b.style.color = st === "off" ? "#DD0B1B" : ""; b.dataset.st = st;
+  }
+  function api(q){
+    return fetch(API + "?" + q + "&_=" + Date.now(), {cache:"no-store"}).then(function(r){ return r.json(); }).then(function(o){
+      if(!o || !o.ok) throw new Error("api"); return o;
+    });
+  }
+  function pull(){
+    if(!hasApi()) return Promise.resolve();
+    return api("action=load").then(function(o){
+      painted = toSet(o.p);
+      Object.keys(pending).forEach(function(k){ if(pending[k]) painted[k] = 1; else delete painted[k]; });
+      save(); stats(); overlay.redraw();
+      if(!Object.keys(pending).length) setSync("ok");
+    });
+  }
+  function flush(){
+    if(!hasApi()){ setSync("none"); return; }
+    if(syncing) return;
+    var keys = Object.keys(pending);
+    if(!keys.length){ setSync("ok"); return; }
+    syncing = true; setSync("saving");
+    var snap = {}; keys.forEach(function(k){ snap[k] = pending[k]; });
+    var jobs = [];
+    [1, 0].forEach(function(v){
+      var list = keys.filter(function(k){ return snap[k] === v; });
+      for(var i = 0; i < list.length; i += 150) jobs.push({on:v, keys:list.slice(i, i + 150)});
+    });
+    var chain = Promise.resolve();
+    jobs.forEach(function(j){
+      chain = chain.then(function(){
+        return api("action=set&on=" + j.on + "&keys=" + encodeURIComponent(j.keys.join(";"))).then(function(){
+          j.keys.forEach(function(k){ if(pending[k] === snap[k]) delete pending[k]; });
+          savePending();
+        });
+      });
+    });
+    chain.then(function(){
+      syncing = false;
+      if(Object.keys(pending).length) flush(); else setSync("ok");
+    }).catch(function(){
+      syncing = false; setSync("off");
+      clearTimeout(retryT); retryT = setTimeout(flush, 6000);
+    });
+  }
+  function queue(k, on){
+    pending[k] = on ? 1 : 0; savePending();
+    clearTimeout(flushT); flushT = setTimeout(flush, 350);
+    if(hasApi()) setSync("saving");
   }
   function toSet(a){ var o = {}; (a||[]).forEach(function(k){ o[k] = 1; }); return o; }
 
@@ -206,6 +267,7 @@ footer{flex:none;background:#fff;border-top:1px solid var(--line);padding:8px ma
   map.on("click", function(e){
     var k = cellOf(e.latlng.lat, e.latlng.lng);
     if(painted[k]) delete painted[k]; else painted[k] = 1;
+    queue(k, !!painted[k]);
     save(); stats(); overlay.redraw();
   });
   ["gesturestart","gesturechange","gestureend"].forEach(function(n){
@@ -219,16 +281,11 @@ footer{flex:none;background:#fff;border-top:1px solid var(--line);padding:8px ma
     document.getElementById("sArea").textContent = "約" + (np * CELL_M * CELL_M / 1e6).toFixed(2) + " km²";
   }
 
-  var resetArm = 0;
-  document.getElementById("btnReset").addEventListener("click", function(){
-    var btn = this;
-    if(!resetArm){
-      resetArm = 1; btn.textContent = "もう一度押すと全消し"; btn.style.background = "#DD0B1B"; btn.style.color = "#fff";
-      setTimeout(function(){ resetArm = 0; btn.textContent = "全部消す"; btn.style.background = ""; btn.style.color = ""; }, 3000);
-      return;
-    }
-    resetArm = 0; btn.textContent = "全部消す"; btn.style.background = ""; btn.style.color = "";
-    painted = {}; target = {}; save(); stats(); overlay.redraw(); toast("全部消しました");
+  document.getElementById("btnSync").addEventListener("click", function(){
+    if(!hasApi()) return;
+    setSync("saving"); syncing = false;
+    flush();
+    pull().catch(function(){ setSync("off"); });
   });
 
   var sheet = document.getElementById("sheet"), codeEl = document.getElementById("code");
@@ -249,8 +306,8 @@ footer{flex:none;background:#fff;border-top:1px solid var(--line);padding:8px ma
     if(v.indexOf("POSTMAP1:") !== 0){ toast("保存コードの形式が違います"); return; }
     try{
       var o = JSON.parse(decodeURIComponent(escape(atob(v.slice(9)))));
-      painted = toSet(o.p); target = toSet(o.t);
-      save(); stats(); overlay.redraw(); sheet.classList.remove("on"); toast("読み込みました");
+      (o.p || []).forEach(function(k){ painted[k] = 1; pending[k] = 1; });
+      savePending(); save(); stats(); overlay.redraw(); flush(); sheet.classList.remove("on"); toast("読み込みました");
     }catch(e){ toast("読み込めませんでした"); }
   });
 
@@ -277,7 +334,26 @@ footer{flex:none;background:#fff;border-top:1px solid var(--line);padding:8px ma
   }
 
   /* ---------- 起動 ---------- */
-  load(); stats(); overlay.redraw(); findGym();
+  load(); loadPending();
+  /* この端末に残っている今までの塗りを、共有保存へ一度だけ引き継ぐ */
+  try{
+    if(hasApi() && !localStorage.getItem("posting-map-migrated-v1")){
+      Object.keys(painted).forEach(function(k){ pending[k] = 1; });
+      savePending(); localStorage.setItem("posting-map-migrated-v1", "1");
+    }
+  }catch(e){}
+  stats(); overlay.redraw(); findGym();
+  if(hasApi()){
+    setSync("saving");
+    pull().then(function(){ flush(); }).catch(function(){ setSync("off"); flush(); });
+    setInterval(function(){
+      if(document.hidden || Object.keys(pending).length || syncing) return;
+      pull().catch(function(){ setSync("off"); });
+    }, 20000);
+    document.addEventListener("visibilitychange", function(){
+      if(!document.hidden){ flush(); pull().catch(function(){ setSync("off"); }); }
+    });
+  } else { setSync("none"); }
   setTimeout(function(){ map.invalidateSize(); }, 300);
   window.addEventListener("resize", function(){ map.invalidateSize(); });
 
